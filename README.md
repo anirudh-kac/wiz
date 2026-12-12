@@ -15,10 +15,68 @@ light white warm          (warm / neutral / cool / daylight, or 2200-6500)
 light scene list
 light scene party
 light discover
+light serve               (web control page for your phone, see below)
 ```
 
-Run from this folder, or add this folder to your PATH to use `light` anywhere.
-Without the wrapper: `python wiz.py <command>`.
+Needs Python 3.8+ and nothing else. Works on Windows, Linux and macOS.
+
+**Windows:** run `light <command>` from this folder (uses `light.cmd`), or add
+the folder to your PATH. Without the wrapper: `python wiz.py <command>`.
+
+**Linux / macOS:**
+```sh
+git clone https://github.com/anirudh-kac/wiz.git && cd wiz
+./light status
+# optional: use `light` from anywhere
+mkdir -p ~/.local/bin && ln -s "$PWD/light" ~/.local/bin/light
+```
+The computer must be on the same Wi-Fi/LAN as the bulb. Under WSL2 or Docker,
+the network is virtual: `discover` won't find the bulb, but commands still
+work using the saved IP.
+
+### Run the web page as a service (Linux, systemd)
+
+Starts `light serve` at boot and restarts it if it crashes:
+```sh
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/light-serve.service <<EOF
+[Unit]
+Description=WiZ light control page
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env python3 $PWD/wiz.py serve -q
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now light-serve
+sudo loginctl enable-linger "$USER"   # keep running when logged out
+```
+Check it with `systemctl --user status light-serve`. If the `ufw` firewall
+is on, allow only Tailscale: `sudo ufw allow in on tailscale0 to any port 8080`.
+Tailscale on Linux: `curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`.
+
+## Phone / remote control
+
+`light serve` starts a small control page on port 8080, with on/off,
+brightness, whites, colours and scenes. The PC must be on and awake at home.
+
+- **On home Wi-Fi:** open `http://192.168.29.250:8080` on your phone.
+- **From anywhere:** use [Tailscale](https://tailscale.com), a free private
+  network between your own devices:
+  1. Install Tailscale on the PC (`winget install tailscale.tailscale`) and sign in.
+  2. Install the Tailscale app on your phone and sign in with the **same account**.
+  3. Open `http://<pc-name>:8080` on your phone. Use the PC's name or its
+     `100.x.y.z` address, both shown in the Tailscale app.
+
+Never forward port 8080 (or the bulb's 38899) on your router: the page has
+no password, so only devices on your Wi-Fi or your Tailscale account
+should be able to reach it.
+
+Options: `light serve --port 9000`, `light serve -q` (no request logging).
 
 ## The bulb
 

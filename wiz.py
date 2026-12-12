@@ -2,7 +2,8 @@
 """Control a Philips WiZ bulb over the local network (UDP port 38899).
 
 No cloud, no account, no third-party packages. The bulb must be on the same
-Wi-Fi as this computer.
+Wi-Fi as this computer. `light serve` starts a small web page so a phone can
+control the bulb too (use Tailscale to reach it from outside the home).
 """
 
 import argparse
@@ -10,6 +11,7 @@ import ipaddress
 import json
 import socket
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 PORT = 38899
@@ -40,6 +42,10 @@ COLORS = {
 
 # Named whites map to a colour temperature in Kelvin.
 WHITES = {"warm": 2700, "neutral": 4000, "cool": 5500, "daylight": 6500}
+
+
+class WizError(Exception):
+    """A problem talking to the bulb or with the requested setting."""
 
 
 # ---------------------------------------------------------------- config ---
@@ -103,9 +109,13 @@ def scan(hint_ip=None, timeout=2.5):
     s.settimeout(timeout)
     found = {}
     try:
-        s.sendto(msg, (str(net.broadcast_address), PORT))
-        for host in net.hosts():
-            s.sendto(msg, (str(host), PORT))
+        # Some systems (Linux) can raise for an unreachable address;
+        # skip it and keep going.
+        for host in [net.broadcast_address, *net.hosts()]:
+            try:
+                s.sendto(msg, (str(host), PORT))
+            except OSError:
+                pass
         while True:
             try:
                 data, addr = s.recvfrom(4096)
@@ -137,16 +147,76 @@ def find_bulb(cfg, verbose=True):
                     print(f"Found bulb at new address {ip} (saved).",
                           file=sys.stderr)
             return ip
-    sys.exit("Bulb not found. Is it powered on and on the same Wi-Fi?")
+    raise WizError("Bulb not found. Is it powered on and on the same Wi-Fi?")
+
+
+def get_state(cfg):
+    """Return (ip, getPilot result dict)."""
+    ip = find_bulb(cfg)
+    reply = send(ip, {"method": "getPilot", "params": {}})
+    if not reply or "result" not in reply:
+        raise WizError("No reply from bulb.")
+    return ip, reply["result"]
 
 
 def set_pilot(ip, **params):
     reply = send(ip, {"method": "setPilot", "params": params})
     if not reply or not reply.get("result", {}).get("success"):
-        sys.exit(f"Bulb did not confirm the change. Reply: {reply}")
+        raise WizError(f"Bulb did not confirm the change. Reply: {reply}")
 
 
-# -------------------------------------------------------------- commands ---
+# ------------------------------------------------------- value parsing ---
+
+def check_brightness(pct):
+    pct = int(pct)
+    if not 10 <= pct <= 100:
+        raise WizError("Brightness must be between 10 and 100 "
+                       "(bulb minimum is 10).")
+    return pct
+
+
+def parse_color(text):
+    t = str(text).lower().lstrip("#")
+    if t in COLORS:
+        return COLORS[t]
+    if len(t) == 6:
+        try:
+            return tuple(int(t[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            pass
+    if "," in t:
+        try:
+            rgb = tuple(int(x) for x in t.split(","))
+            if len(rgb) == 3 and all(0 <= v <= 255 for v in rgb):
+                return rgb
+        except ValueError:
+            pass
+    raise WizError(f"Unknown colour '{text}'. Use a name "
+                   f"({', '.join(COLORS)}), a hex code like ff8800, "
+                   "or r,g,b like 255,136,0.")
+
+
+def parse_white(text):
+    val = str(text).lower().rstrip("k")
+    if val in WHITES:
+        return WHITES[val]
+    try:
+        kelvin = int(val)
+    except ValueError:
+        raise WizError(f"Use {', '.join(WHITES)} or a number 2200-6500.")
+    if not 2200 <= kelvin <= 6500:
+        raise WizError("Colour temperature must be between 2200 and 6500 K.")
+    return kelvin
+
+
+def parse_scene(text):
+    key = str(text).lower().replace(" ", "").replace("-", "")
+    if key in SCENES:
+        return SCENES[key]
+    if key.isdigit() and int(key) in SCENE_NAMES:
+        return int(key)
+    raise WizError(f"Unknown scene '{text}'. Run: light scene list")
+
 
 def describe(result):
     if not result.get("state"):
@@ -162,18 +232,19 @@ def describe(result):
     return ", ".join(parts)
 
 
+def signal_quality(rssi):
+    return "good" if rssi > -67 else "ok" if rssi > -75 else "weak"
+
+
+# -------------------------------------------------------------- commands ---
+
 def cmd_status(args, cfg):
-    ip = find_bulb(cfg)
-    reply = send(ip, {"method": "getPilot", "params": {}})
-    if not reply:
-        sys.exit("No reply from bulb.")
-    r = reply["result"]
+    ip, r = get_state(cfg)
     print(f"Bulb {ip}  (MAC {cfg['mac']})")
     print(f"  {describe(r)}")
     rssi = r.get("rssi")
     if rssi is not None:
-        quality = "good" if rssi > -67 else "ok" if rssi > -75 else "weak"
-        print(f"  Wi-Fi signal: {rssi} dBm ({quality})")
+        print(f"  Wi-Fi signal: {rssi} dBm ({signal_quality(rssi)})")
 
 
 def cmd_on(args, cfg):
@@ -187,64 +258,32 @@ def cmd_off(args, cfg):
 
 
 def cmd_toggle(args, cfg):
-    ip = find_bulb(cfg)
-    reply = send(ip, {"method": "getPilot", "params": {}})
-    on = bool(reply and reply["result"].get("state"))
+    ip, r = get_state(cfg)
+    on = bool(r.get("state"))
     set_pilot(ip, state=not on)
     print("Off." if on else "On.")
 
 
 def cmd_brightness(args, cfg):
-    pct = args.percent
-    if not 10 <= pct <= 100:
-        sys.exit("Brightness must be between 10 and 100 (bulb minimum is 10).")
+    pct = check_brightness(args.percent)
     set_pilot(find_bulb(cfg), state=True, dimming=pct)
     print(f"Brightness {pct}%.")
-
-
-def parse_color(text):
-    t = text.lower().lstrip("#")
-    if t in COLORS:
-        return COLORS[t]
-    if len(t) == 6:
-        try:
-            return tuple(int(t[i:i + 2], 16) for i in (0, 2, 4))
-        except ValueError:
-            pass
-    if "," in t:
-        try:
-            rgb = tuple(int(x) for x in t.split(","))
-            if len(rgb) == 3 and all(0 <= v <= 255 for v in rgb):
-                return rgb
-        except ValueError:
-            pass
-    sys.exit(f"Unknown colour '{text}'. Use a name ({', '.join(COLORS)}), "
-             "a hex code like ff8800, or r,g,b like 255,136,0.")
 
 
 def cmd_color(args, cfg):
     r, g, b = parse_color(args.color)
     params = {"state": True, "r": r, "g": g, "b": b}
     if args.brightness:
-        params["dimming"] = args.brightness
+        params["dimming"] = check_brightness(args.brightness)
     set_pilot(find_bulb(cfg), **params)
     print(f"Colour set to rgb({r},{g},{b}).")
 
 
 def cmd_white(args, cfg):
-    val = args.temp.lower().rstrip("k")
-    if val in WHITES:
-        kelvin = WHITES[val]
-    else:
-        try:
-            kelvin = int(val)
-        except ValueError:
-            sys.exit(f"Use {', '.join(WHITES)} or a number 2200-6500.")
-    if not 2200 <= kelvin <= 6500:
-        sys.exit("Colour temperature must be between 2200 and 6500 K.")
+    kelvin = parse_white(args.temp)
     params = {"state": True, "temp": kelvin}
     if args.brightness:
-        params["dimming"] = args.brightness
+        params["dimming"] = check_brightness(args.brightness)
     set_pilot(find_bulb(cfg), **params)
     print(f"White {kelvin}K.")
 
@@ -254,12 +293,7 @@ def cmd_scene(args, cfg):
         for sid, name in sorted(SCENE_NAMES.items()):
             print(f"  {sid:>2}  {name}")
         return
-    key = args.name.lower().replace(" ", "").replace("-", "")
-    sid = SCENES.get(key)
-    if sid is None and key.isdigit():
-        sid = int(key)
-    if sid is None:
-        sys.exit(f"Unknown scene '{args.name}'. Run: scene list")
+    sid = parse_scene(args.name)
     params = {"state": True, "sceneId": sid}
     if args.speed:
         params["speed"] = args.speed
@@ -290,6 +324,269 @@ def cmd_config(args, cfg):
     print(f"(stored in {CONFIG_FILE})")
 
 
+# ------------------------------------------------------------ web server ---
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#16130f">
+<title>Light</title>
+<style>
+  :root { --bg:#16130f; --card:#221e18; --line:#3a332a; --text:#f3ece2;
+          --muted:#a89c8c; --accent:#ffb347; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.4 system-ui, -apple-system, Segoe UI, sans-serif;
+         background:var(--bg); color:var(--text); }
+  main { max-width:440px; margin:0 auto; padding:20px 16px 40px; }
+  header { display:flex; align-items:center; gap:14px; margin-bottom:18px; }
+  #glow { width:54px; height:54px; border-radius:50%; flex:none;
+          background:#333; box-shadow:0 0 0 #0000; transition:all .3s; }
+  h1 { font-size:20px; margin:0; }
+  #summary { color:var(--muted); font-size:14px; }
+  section { background:var(--card); border:1px solid var(--line);
+            border-radius:14px; padding:14px; margin-bottom:12px; }
+  h2 { font-size:13px; font-weight:600; color:var(--muted); margin:0 0 10px;
+       text-transform:uppercase; letter-spacing:.06em; }
+  .row { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+  .row.two { grid-template-columns:1fr 1fr; }
+  button, select { font:inherit; color:var(--text); background:#2c2720;
+         border:1px solid var(--line); border-radius:10px; padding:12px 6px;
+         cursor:pointer; }
+  button:active { transform:scale(.97); }
+  button.primary { background:var(--accent); color:#1b1408; border:0;
+                   font-weight:600; }
+  .sw { height:44px; border:2px solid #0000; }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  input[type=color] { width:100%; height:44px; border:0; background:none;
+                      padding:0; }
+  .split { display:grid; grid-template-columns:1fr 1fr; gap:8px;
+           margin-top:8px; }
+  select { width:100%; }
+  #msg { min-height:20px; font-size:14px; color:var(--muted);
+         text-align:center; }
+  #msg.err { color:#ff7b6b; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div id="glow"></div>
+    <div><h1>Light</h1><div id="summary">Connecting...</div></div>
+  </header>
+
+  <section>
+    <div class="row two">
+      <button class="primary" onclick="set({state:true})">On</button>
+      <button onclick="set({state:false})">Off</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Brightness <span id="bval"></span></h2>
+    <input id="bright" type="range" min="10" max="100" step="5"
+           oninput="bval.textContent=this.value+'%'"
+           onchange="set({dimming:+this.value})">
+  </section>
+
+  <section>
+    <h2>White</h2>
+    <div class="row">
+      <button onclick="set({white:'warm'})">Warm</button>
+      <button onclick="set({white:'neutral'})">Neutral</button>
+      <button onclick="set({white:'cool'})">Cool</button>
+      <button onclick="set({white:'daylight'})">Day</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Colour</h2>
+    <div class="row" id="swatches"></div>
+    <div class="split">
+      <input id="picker" type="color" value="#ff8800">
+      <button onclick="set({color:picker.value})">Use picked</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Scene</h2>
+    <select id="scene" onchange="this.value && set({scene:this.value})">
+      <option value="">Choose a scene...</option>
+    </select>
+  </section>
+
+  <div id="msg"></div>
+</main>
+<script>
+const COLORS = __COLORS__, SCENES = __SCENES__;
+const $ = id => document.getElementById(id);
+const sw = $('swatches');
+for (const [name, [r,g,b]] of Object.entries(COLORS)) {
+  if (name === 'white') continue;
+  const btn = document.createElement('button');
+  btn.className = 'sw'; btn.title = name;
+  btn.style.background = `rgb(${r},${g},${b})`;
+  btn.onclick = () => set({color: name});
+  sw.appendChild(btn);
+}
+for (const name of SCENES) {
+  const o = document.createElement('option');
+  o.value = name; o.textContent = name; $('scene').appendChild(o);
+}
+
+function kelvinRgb(k) {
+  const t = (k - 2200) / 4300;
+  return [255, Math.round(170 + 80*t), Math.round(90 + 160*t)];
+}
+function show(s) {
+  $('summary').textContent = s.summary +
+    (s.rssi != null ? ` · signal ${s.signal}` : '');
+  let rgb = null;
+  if (s.state) {
+    if (s.temp) rgb = kelvinRgb(s.temp);
+    else if (s.r != null) rgb = [s.r, s.g, s.b];
+    else rgb = [255, 200, 140];
+  }
+  const g = $('glow');
+  if (rgb) {
+    const a = 0.35 + 0.65 * (s.dimming || 100) / 100;
+    g.style.background = `rgba(${rgb},${a})`;
+    g.style.boxShadow = `0 0 28px rgba(${rgb},${a*0.8})`;
+  } else { g.style.background = '#333'; g.style.boxShadow = 'none'; }
+  if (s.dimming) { $('bright').value = s.dimming;
+                   $('bval').textContent = s.dimming + '%'; }
+}
+function note(text, err) {
+  const m = $('msg'); m.textContent = text; m.className = err ? 'err' : '';
+}
+async function call(url, opts) {
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error);
+  return data;
+}
+async function refresh() {
+  try { show(await call('/api/status')); note(''); }
+  catch (e) { note(e.message, true); }
+}
+async function set(body) {
+  note('Sending...');
+  try {
+    show(await call('/api/set', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)}));
+    note('Done');
+    $('scene').value = '';
+  } catch (e) { note(e.message, true); }
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+</script>
+</body>
+</html>
+"""
+
+
+def state_json(cfg):
+    ip, r = get_state(cfg)
+    out = {"ok": True, "ip": ip, "summary": describe(r),
+           "state": bool(r.get("state")), "dimming": r.get("dimming"),
+           "temp": r.get("temp") or None, "rssi": r.get("rssi")}
+    if r.get("rssi") is not None:
+        out["signal"] = signal_quality(r["rssi"])
+    if r.get("sceneId"):
+        out["scene"] = SCENE_NAMES.get(r["sceneId"])
+    elif "r" in r and not r.get("temp"):
+        out.update(r=r["r"], g=r["g"], b=r["b"])
+    return out
+
+
+def apply_request(cfg, body):
+    """Turn a JSON body from the page into one setPilot call."""
+    params = {}
+    if "state" in body:
+        params["state"] = bool(body["state"])
+    if "dimming" in body:
+        params["dimming"] = check_brightness(body["dimming"])
+        params["state"] = True
+    if "white" in body:
+        params.update(state=True, temp=parse_white(body["white"]))
+    if "color" in body:
+        r, g, b = parse_color(body["color"])
+        params.update(state=True, r=r, g=g, b=b)
+    if "scene" in body:
+        params.update(state=True, sceneId=parse_scene(body["scene"]))
+    if not params:
+        raise WizError("Nothing to change.")
+    set_pilot(find_bulb(cfg), **params)
+
+
+def make_handler(cfg, quiet):
+    page = (PAGE.replace("__COLORS__", json.dumps(COLORS))
+                .replace("__SCENES__", json.dumps(list(SCENES))).encode())
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code, body, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code, obj):
+            self._send(code, json.dumps(obj).encode(), "application/json")
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                self._send(200, page, "text/html; charset=utf-8")
+            elif self.path == "/api/status":
+                try:
+                    self._json(200, state_json(cfg))
+                except WizError as e:
+                    self._json(502, {"ok": False, "error": str(e)})
+            else:
+                self._json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self):
+            if self.path != "/api/set":
+                self._json(404, {"ok": False, "error": "Not found"})
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length", 0)), 4096)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise WizError("Expected a JSON object.")
+                apply_request(cfg, body)
+                self._json(200, state_json(cfg))
+            except (WizError, ValueError, TypeError) as e:
+                self._json(400, {"ok": False, "error": str(e)})
+
+        def log_message(self, fmt, *args):
+            if not quiet:
+                super().log_message(fmt, *args)
+
+    return Handler
+
+
+def cmd_serve(args, cfg):
+    server = HTTPServer((args.host, args.port), make_handler(cfg, args.quiet))
+    host = socket.gethostname()
+    print(f"Light control page running on port {args.port}.")
+    print(f"  This PC:      http://localhost:{args.port}")
+    print(f"  Home Wi-Fi:   http://{local_ip(cfg['ip'])}:{args.port}")
+    print(f"  Tailscale:    http://{host.lower()}:{args.port}  "
+          "(phone must be on Tailscale)")
+    print("Press Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        server.server_close()
+
+
 # ------------------------------------------------------------------- CLI ---
 
 EPILOG = """\
@@ -307,6 +604,7 @@ examples:
   light scene ocean -s 50      scene with speed 10-200
   light discover               list every WiZ bulb on the network
   light config --ip 1.2.3.4    change saved IP (or --mac for another bulb)
+  light serve                  web control page on port 8080 (for phones)
 
 The bulb is found by its saved IP. If it does not answer there, the whole
 subnet is scanned and the bulb is matched by MAC; the new IP is saved.
@@ -358,6 +656,20 @@ def build_parser():
     cf.add_argument("--ip")
     cf.add_argument("--mac")
     cf.set_defaults(func=cmd_config)
+
+    sv = sub.add_parser(
+        "serve", help="run a web control page (for phones / remote use)",
+        description="Serve a phone-friendly control page. Anyone who can "
+                    "reach this PC on the port can control the light, so "
+                    "use it on your home Wi-Fi or over Tailscale only; "
+                    "never forward the port on your router.")
+    sv.add_argument("-p", "--port", type=int, default=8080,
+                    help="port to listen on (default 8080)")
+    sv.add_argument("--host", default="0.0.0.0",
+                    help="address to listen on (default: all interfaces)")
+    sv.add_argument("-q", "--quiet", action="store_true",
+                    help="don't log each request")
+    sv.set_defaults(func=cmd_serve)
     return p
 
 
@@ -367,7 +679,10 @@ def main():
     if not args.command:
         parser.print_help()
         return
-    args.func(args, load_config())
+    try:
+        args.func(args, load_config())
+    except WizError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":
